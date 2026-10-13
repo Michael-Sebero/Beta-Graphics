@@ -1,0 +1,12 @@
+# Beta 1.7.3 names for blocks and items whose names changed by 1.12.2.
+# Taken from b1.7.3's lang/en_US.lang; every other string falls through to vanilla.
+item.bootsGold.name=Golden boots
+item.bucketLava.name=Lava bucket
+tile.cloth.white.name=Wool
+tile.fence.name=Fence
+tile.grass.name=Grass
+tile.litpumpkin.name=Jack 'o' Lantern
+tile.stairsStone.name=Stone Stairs
+tile.stairsWood.name=Wooden Stairs
+tile.stoneSlab.cobble.name=Stone Slab
+tile.trapdoor.name=Trapdoor

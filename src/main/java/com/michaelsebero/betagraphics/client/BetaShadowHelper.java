@@ -1,210 +1,139 @@
 package com.michaelsebero.betagraphics.client;
 
-import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.renderer.BufferBuilder;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.renderer.Tessellator;
-import net.minecraft.client.renderer.entity.Render;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLiving;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.item.EntityBoat;
+import net.minecraft.entity.item.EntityFallingBlock;
+import net.minecraft.entity.item.EntityItem;
+import net.minecraft.entity.item.EntityMinecart;
+import net.minecraft.entity.item.EntityTNTPrimed;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.util.EnumBlockRenderType;
 import net.minecraft.util.ResourceLocation;
+import net.minecraft.util.math.AxisAlignedBB;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.world.World;
 
-import java.lang.reflect.Field;
-
 /**
- * Replaces 1.12.2's entity blob shadow with Beta 1.7.3b's exact logic.
+ * Entity blob shadows, Beta 1.7.3 style.
  *
- * Beta 1.7.3b shadow conditions (Render.java line 118):
- *   1. A non-air block exists directly below the tested position.
- *   2. The combined light level (max of reduced-sky and block) is > 3.
- * Both conditions must be true for a shadow quad to render. 1.12.2 has no
- * condition 2; the shadow renders at any light level with fading opacity.
+ * 1.12.2's Render.renderShadow is already a straight port of Beta's (same
+ * block scan, same "light above 3" cut-off, same alpha formula), with one
+ * difference: Beta measured the entity's height above each block from
+ *   posY + getShadowSize()
+ * while 1.12.2 uses the feet. Beta's posY wasn't always the feet either
+ * (items and vehicles were centred on it), so translated into 1.12.2's
+ * feet-based posY the offset is:
+ *   - mobs:                         height / 2  (Entity.getShadowSize default)
+ *   - dropped items:                height      (yOffset h/2 + getShadowSize h/2)
+ *   - boats, minecarts, TNT, sand:  height / 2  (yOffset h/2, getShadowSize 0)
+ *   - players, everything else:     0
+ * so mob shadows are fainter than modern ones (a zombie's by 0.225 alpha)
+ * and fade faster as they jump.
  *
- * Shadow opacity formula (renderShadowOnBlock):
- *   alpha = (shadowOpacity - heightAboveBlock / 2) * 0.5 * getLightBrightness(bx, by, bz)
- *
- * Render.shadowSize is located by type scan (first float field declared on
- * Render) rather than by name, making the lookup immune to SRG/MCP mapping
- * differences. A MutableBlockPos is reused across the inner loop to avoid
- * per-iteration heap allocation for large entities with wide shadow radii.
- *
- * UV formula (centred on entity XZ, scaled by shadowSize):
- *   u = (entityX_render - blockCornerX_render) / (2 * shadowSize) + 0.5
- *   v = (entityZ_render - blockCornerZ_render) / (2 * shadowSize) + 0.5
+ * Beta read light with world.skylightSubtracted applied, so outdoor shadows
+ * vanish at night; BetaGraphicsEventHandler keeps that value current on the
+ * client world, which getLightFromNeighbors / getLightBrightness use.
  */
 public final class BetaShadowHelper {
 
-    private static final ResourceLocation SHADOW_TEXTURE =
-        new ResourceLocation("textures/misc/shadow.png");
-
-    /**
-     * Render.shadowSize — first float field declared on the class.
-     * This is unambiguous: all other float-like values live on subclasses
-     * or on RenderManager rather than on Render directly.
-     */
-    private static final Field SHADOW_SIZE_FIELD;
-
-    static {
-        Field found = null;
-        for (Field f : Render.class.getDeclaredFields()) {
-            if (f.getType() == float.class) {
-                f.setAccessible(true);
-                found = f;
-                System.out.println("[BetaGraphics] Located Render float field '"
-                    + f.getName() + "' as shadowSize — shadow patch ready.");
-                break;
-            }
-        }
-        SHADOW_SIZE_FIELD = found;
-        if (SHADOW_SIZE_FIELD == null) {
-            System.err.println(
-                "[BetaGraphics] Could not locate shadowSize in Render. Shadow threshold disabled.");
-        }
-    }
+    private static final ResourceLocation SHADOW_TEXTURE = new ResourceLocation("textures/misc/shadow.png");
 
     private BetaShadowHelper() {}
 
-    /**
-     * Full replacement for {@code Render.renderShadow}.
-     * Parameters match the 1.12.2 signature exactly.
-     *
-     * @param renderer     The entity renderer (this).
-     * @param entity       The entity being rendered.
-     * @param x            Entity X in render-camera space.
-     * @param y            Entity Y in render-camera space.
-     * @param z            Entity Z in render-camera space.
-     * @param shadowOpacity Distance-faded opacity from doRenderShadowAndFire.
-     * @param partialTicks  For position interpolation.
-     */
-    public static void renderBetaShadow(Render<?> renderer, Entity entity,
-            double x, double y, double z, float shadowOpacity, float partialTicks) {
-
-        if (SHADOW_SIZE_FIELD == null) return;
-
-        float shadowSize;
-        try {
-            shadowSize = SHADOW_SIZE_FIELD.getFloat(renderer);
-        } catch (IllegalAccessException e) {
-            return;
+    public static float getBetaShadowOffset(Entity entity) {
+        if (entity instanceof EntityPlayer) return 0.0F;
+        if (entity instanceof EntityLivingBase) return entity.height / 2.0F;
+        if (entity instanceof EntityItem) return entity.height;
+        if (entity instanceof EntityBoat || entity instanceof EntityMinecart
+            || entity instanceof EntityTNTPrimed || entity instanceof EntityFallingBlock) {
+            return entity.height / 2.0F;
         }
-        if (shadowSize <= 0.0F) return;
+        return 0.0F;
+    }
 
-        RenderManager rm = renderer.getRenderManager();
-        World world = rm.world;
+    /** Replacement body for Render.renderShadow. */
+    public static void renderShadow(RenderManager renderManager, float shadowSize, Entity entity,
+                                    double x, double y, double z, float shadowAlpha, float partialTicks) {
+        World world = renderManager.world;
         if (world == null) return;
 
-        // Interpolated entity world position.
-        // eyBase: pure interpolated Y with no shadow offset — used for the
-        // render-to-world offset calculation so offY == -rm.viewerPosY exactly.
-        // ey: eyBase + shadowSize, used for height-above-block comparisons,
-        // matching Beta's var15 = lastTickPosY + (posY - lastTickPosY) * pt + getShadowSize().
-        double ex     = entity.lastTickPosX + (entity.posX - entity.lastTickPosX) * partialTicks;
-        double eyBase = entity.lastTickPosY + (entity.posY - entity.lastTickPosY) * partialTicks;
-        double ez     = entity.lastTickPosZ + (entity.posZ - entity.lastTickPosZ) * partialTicks;
-        double ey     = eyBase + shadowSize;
+        float size = shadowSize;
+        if (entity instanceof EntityLiving) {
+            EntityLiving living = (EntityLiving) entity;
+            size *= living.getRenderSizeModifier();
+            if (living.isChild()) size *= 0.5F;
+        }
 
-        double offX = x - ex;
-        double offY = y - eyBase;
-        double offZ = z - ez;
+        double ex = entity.lastTickPosX + (entity.posX - entity.lastTickPosX) * partialTicks;
+        double feetY = entity.lastTickPosY + (entity.posY - entity.lastTickPosY) * partialTicks;
+        double ez = entity.lastTickPosZ + (entity.posZ - entity.lastTickPosZ) * partialTicks;
+        float offset = getBetaShadowOffset(entity);
+        double ey = feetY + offset;
 
-        int minX = MathHelper.floor(ex - shadowSize);
-        int maxX = MathHelper.floor(ex + shadowSize);
-        int minY = MathHelper.floor(ey - shadowSize);
-        int maxY = MathHelper.floor(ey);
-        int minZ = MathHelper.floor(ez - shadowSize);
-        int maxZ = MathHelper.floor(ez + shadowSize);
+        // Render-space minus world-space, to place quads relative to the camera.
+        double xOffset = x - ex;
+        double yOffset = y - feetY;
+        double zOffset = z - ez;
 
         GlStateManager.enableBlend();
-        GlStateManager.blendFunc(
-            GlStateManager.SourceFactor.SRC_ALPHA,
-            GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA
-        );
-        rm.renderEngine.bindTexture(SHADOW_TEXTURE);
+        GlStateManager.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA);
+        renderManager.renderEngine.bindTexture(SHADOW_TEXTURE);
         GlStateManager.depthMask(false);
 
-        Tessellator tess = Tessellator.getInstance();
-        BufferBuilder buf = tess.getBuffer();
-        buf.begin(7 /* GL_QUADS */, DefaultVertexFormats.POSITION_TEX_COLOR);
+        Tessellator tessellator = Tessellator.getInstance();
+        BufferBuilder buffer = tessellator.getBuffer();
+        buffer.begin(7, DefaultVertexFormats.POSITION_TEX_COLOR);
 
-        BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
-
-        for (int bx = minX; bx <= maxX; bx++) {
-            for (int by = minY; by <= maxY; by++) {
-                for (int bz = minZ; bz <= maxZ; bz++) {
-
-                    // Condition 1: non-air block directly below.
-                    mpos.setPos(bx, by - 1, bz);
-                    IBlockState ground = world.getBlockState(mpos);
-                    if (ground.getMaterial() == Material.AIR) continue;
-
-                    // Condition 2: Beta's Render.java line 118 — light must be > 3.
-                    mpos.setPos(bx, by, bz);
-                    if (world.getLightFromNeighbors(mpos) <= 3) continue;
-
-                    renderShadowQuad(buf, ground, world,
-                        bx, by, bz,
-                        ex, ey, ez, x, z,
-                        shadowOpacity, shadowSize,
-                        offX, offY, offZ,
-                        mpos);
-                }
+        BlockPos from = new BlockPos(MathHelper.floor(ex - size), MathHelper.floor(ey - size), MathHelper.floor(ez - size));
+        BlockPos to = new BlockPos(MathHelper.floor(ex + size), MathHelper.floor(ey), MathHelper.floor(ez + size));
+        for (BlockPos pos : BlockPos.getAllInBoxMutable(from, to)) {
+            IBlockState below = world.getBlockState(pos.down());
+            if (below.getRenderType() != EnumBlockRenderType.INVISIBLE && world.getLightFromNeighbors(pos) > 3) {
+                renderShadowOnBlock(buffer, world, below, pos, x, y + offset, z, shadowAlpha, size,
+                    xOffset, yOffset, zOffset);
             }
         }
 
-        tess.draw();
-
+        tessellator.draw();
         GlStateManager.color(1.0F, 1.0F, 1.0F, 1.0F);
         GlStateManager.disableBlend();
         GlStateManager.depthMask(true);
     }
 
-    /**
-     * Draws one shadow quad on the top face of block (bx, by, bz).
-     * Direct port of Beta's renderShadowOnBlock.
-     *
-     * Alpha formula: (shadowOpacity - heightAboveBlock/2) * 0.5 * getLightBrightness
-     * UV formula:    u/v centred on entity XZ, scaled by shadowSize * 2.
-     */
-    private static void renderShadowQuad(BufferBuilder buf, IBlockState state, World world,
-            int bx, int by, int bz,
-            double ex, double ey, double ez, double rx, double rz,
-            float shadowOpacity, float shadowSize,
-            double offX, double offY, double offZ,
-            BlockPos.MutableBlockPos mpos) {
-
+    /** Render.renderShadowSingle / Beta's renderShadowOnBlock. */
+    private static void renderShadowOnBlock(BufferBuilder buffer, World world, IBlockState state, BlockPos pos,
+                                            double x, double shadowY, double z, float shadowAlpha, float size,
+                                            double xOffset, double yOffset, double zOffset) {
         if (!state.isFullCube()) return;
 
-        double heightAboveBlock = ey - by;
-
-        double alpha = ((double) shadowOpacity - heightAboveBlock / 2.0D)
-                        * 0.5D
-                        * world.getLightBrightness(mpos);
-
+        double heightAboveBlock = shadowY - (pos.getY() + yOffset);
+        double alpha = (shadowAlpha - heightAboveBlock / 2.0D) * 0.5D * world.getLightBrightness(pos);
         if (alpha < 0.0D) return;
         if (alpha > 1.0D) alpha = 1.0D;
 
-        int a = (int) (alpha * 255.0D);
-
-        double x0 = bx + offX;
-        double x1 = bx + 1.0D + offX;
-        double qy  = by + offY + 0.015625D;
-        double z0 = bz + offZ;
-        double z1 = bz + 1.0D + offZ;
-
-        float twoS = shadowSize * 2.0F;
-        float u0 = (float) ((rx - x0) / twoS + 0.5D);
-        float u1 = (float) ((rx - x1) / twoS + 0.5D);
-        float v0 = (float) ((rz - z0) / twoS + 0.5D);
-        float v1 = (float) ((rz - z1) / twoS + 0.5D);
-
-        buf.pos(x0, qy, z0).tex(u0, v0).color(255, 255, 255, a).endVertex();
-        buf.pos(x0, qy, z1).tex(u0, v1).color(255, 255, 255, a).endVertex();
-        buf.pos(x1, qy, z1).tex(u1, v1).color(255, 255, 255, a).endVertex();
-        buf.pos(x1, qy, z0).tex(u1, v0).color(255, 255, 255, a).endVertex();
+        AxisAlignedBB box = state.getBoundingBox(world, pos);
+        double x0 = pos.getX() + box.minX + xOffset;
+        double x1 = pos.getX() + box.maxX + xOffset;
+        double qy = pos.getY() + box.minY + yOffset + 0.015625D;
+        double z0 = pos.getZ() + box.minZ + zOffset;
+        double z1 = pos.getZ() + box.maxZ + zOffset;
+        float u0 = (float) ((x - x0) / 2.0D / size + 0.5D);
+        float u1 = (float) ((x - x1) / 2.0D / size + 0.5D);
+        float v0 = (float) ((z - z0) / 2.0D / size + 0.5D);
+        float v1 = (float) ((z - z1) / 2.0D / size + 0.5D);
+        float a = (float) alpha;
+        buffer.pos(x0, qy, z0).tex(u0, v0).color(1.0F, 1.0F, 1.0F, a).endVertex();
+        buffer.pos(x0, qy, z1).tex(u0, v1).color(1.0F, 1.0F, 1.0F, a).endVertex();
+        buffer.pos(x1, qy, z1).tex(u1, v1).color(1.0F, 1.0F, 1.0F, a).endVertex();
+        buffer.pos(x1, qy, z0).tex(u1, v0).color(1.0F, 1.0F, 1.0F, a).endVertex();
     }
 }

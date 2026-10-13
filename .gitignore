@@ -1,0 +1,20 @@
+# Gradle
+.gradle/
+build/
+
+# Dev-environment game directory (natives already committed are kept)
+run/*
+!run/natives/
+
+# IDEs
+.idea/
+*.iml
+out/
+.classpath
+.project
+.settings/
+bin/
+.vscode/
+
+# OS junk
+.DS_Store

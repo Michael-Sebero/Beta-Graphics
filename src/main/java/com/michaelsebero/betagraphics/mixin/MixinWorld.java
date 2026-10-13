@@ -1,61 +1,35 @@
 package com.michaelsebero.betagraphics.mixin;
 
-import com.michaelsebero.betagraphics.client.BetaSkyHelper;
-import net.minecraft.entity.Entity;
-import net.minecraft.util.math.Vec3d;
+import net.minecraft.util.math.MathHelper;
 import net.minecraft.world.World;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Mixin targeting World to restore Beta 1.7.3b's sky colour formula.
+ * Beta 1.7.3's star brightness.
  *
- * World.getSkyColor is called from two independent render-side methods:
- *   1. EntityRenderer.updateFogColor — sets the GL clear colour (fog colour) each frame.
- *   2. RenderGlobal.renderSky — colours the sky dome vertices.
+ * Beta's World.getStarBrightness used 1 - (cos(angle * 2PI) * 2 + 0.75);
+ * 1.12.2 uses + 0.25, so modern stars appear well before dark. Peak
+ * brightness (0.5 at midnight) is the same in both.
  *
- * Patching getSkyColor at the World level fixes both paths simultaneously.
- * Patching only RenderGlobal would leave updateFogColor using 1.12.2's
- * ColorizerSky formula, creating a colour mismatch between fog and sky dome.
+ * getStarBrightnessBody is the default that WorldProvider.getStarBrightness
+ * delegates to, so dimensions that supply their own star brightness keep it.
  *
- * What 1.12.2 getSkyColor does that Beta did not:
- *   - ColorizerSky.getSkyColor(temp): reads a precomputed 256×256 colormap
- *     instead of Beta's direct HSB calculation.
- *   - Fog-blend: multiplies sky colour by (1 - fogFactor) and adds fog colour
- *     * fogFactor. Beta returned the pure biome sky colour; the seamless horizon
- *     transition came entirely from GL_LINEAR fog over the sky dome.
- *
- * SRG mapping:
- *   MCP: getSkyColor(Entity, float) → Vec3d
- *   SRG: func_72833_a(Lnet/minecraft/entity/Entity;F)Lnet/minecraft/util/math/Vec3d;
- *
- * --- FIX: wrong name/remap combination ---
- * This was previously declared with the literal SRG name and remap=false, on
- * the assumption that no refmap is generated for this build and the runtime
- * target is SRG-obfuscated. Neither holds: the toolchain (RetroFuturaGradle)
- * writes a refmap on every compile, and the Mixin annotation processor
- * resolves @Overwrite targets against the MCP-named compilePatchedMcJava
- * output -- confirmed directly by a build where func_72833_a produced
- * "Cannot find target for @Overwrite method in net.minecraft.world.World"
- * while methods targeted by their MCP name in sibling Mixins (e.g.
- * EntityRenderer.setupFog) resolved without complaint. Using the MCP name
- * with the default remap=true lets the annotation processor both find the
- * target now and populate the refmap correctly for whatever obfuscation
- * state the mixin is actually applied against later.
+ * Sky colour needs no override: 1.12.2's getSkyColorBody is Beta's
+ * func_4079_a line for line (the same getSkyColorByTemp HSB formula, plain
+ * brightness multiply, rain/thunder grey blend and lightning flash), apart
+ * from Forge blending neighbouring biomes.
  */
 @Mixin(World.class)
 public abstract class MixinWorld {
 
-    /**
-     * Full replacement of World.getSkyColor with Beta 1.7.3b's formula.
-     * Delegates to {@link BetaSkyHelper#getBetaSkyColor}.
-     *
-     * @reason Replaces 1.12.2's ColorizerSky colormap lookup and fog-blend with
-     *         Beta 1.7.3b's direct HSB sky colour formula.
-     * @author michaelsebero
-     */
-    @Overwrite
-    public Vec3d getSkyColor(Entity entityIn, float partialTicks) {
-        return BetaSkyHelper.getBetaSkyColor((World) (Object) this, entityIn, partialTicks);
+    @Inject(method = "getStarBrightnessBody", at = @At("HEAD"), cancellable = true, remap = false)
+    private void beta$starBrightness(float partialTicks, CallbackInfoReturnable<Float> cir) {
+        float angle = ((World) (Object) this).getCelestialAngle(partialTicks);
+        float f = 1.0F - (MathHelper.cos(angle * ((float) Math.PI * 2.0F)) * 2.0F + 0.75F);
+        f = MathHelper.clamp(f, 0.0F, 1.0F);
+        cir.setReturnValue(f * f * 0.5F);
     }
 }

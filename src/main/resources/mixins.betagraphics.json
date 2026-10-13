@@ -5,18 +5,18 @@
   "compatibilityLevel": "JAVA_8",
   "refmap": "mixins.betagraphics.refmap.json",
   "client": [
-    "MixinEntityRenderer",
-    "MixinRender",
-    "MixinAmbientOcclusionFace",
+    "MixinBlock",
     "MixinBlockLeaves",
+    "MixinEntityRenderer",
+    "MixinModelPig",
+    "MixinRender",
     "MixinRenderEntityItem",
+    "MixinRenderGlobal",
     "MixinRenderSnowball",
     "MixinWorld",
-    "MixinColorizerFoliage",
-    "MixinParticleRain",
     "MixinWorldProvider"
   ],
   "injectors": {
-    "defaultRequire": 1
+    "defaultRequire": 0
   }
 }

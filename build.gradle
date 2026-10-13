@@ -1,5 +1,5 @@
 plugins {
-    id "com.gtnewhorizons.retrofuturagradle" version "1.4.1"
+    id "com.gtnewhorizons.retrofuturagradle" version "1.4.9"
 }
 
 version = "V1"
@@ -59,7 +59,27 @@ jar {
     from sourceSets.main.output
 }
 
+// mixins.betagraphics.json lives with the assets but must list exactly the mixin
+// classes in the code. A stale entry crashes the game at launch, so fail the build instead.
+def checkMixinConfig = tasks.register("checkMixinConfig") {
+    def config = file("src/main/resources/mixins.betagraphics.json")
+    def sources = file("src/main/java")
+    inputs.file(config)
+    inputs.dir(sources)
+    doLast {
+        def json = new groovy.json.JsonSlurper().parse(config)
+        def dir = json.package.replace('.', '/')
+        def listed = (json.mixins ?: []) + (json.client ?: []) + (json.server ?: [])
+        def missing = listed.findAll { !new File(sources, "${dir}/${it.replace('.', '/')}.java").exists() }
+        if (missing) {
+            throw new GradleException("mixins.betagraphics.json lists mixins that don't exist in "
+                + "src/main/java: ${missing}. Remove them from the config (it must match the code).")
+        }
+    }
+}
+
 processResources {
+    dependsOn checkMixinConfig
     inputs.property "version", project.version
     inputs.property "mcversion", "1.12.2"
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE

@@ -1,132 +1,84 @@
 package com.michaelsebero.betagraphics.client;
 
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.EntityRenderer;
-import net.minecraft.client.renderer.texture.DynamicTexture;
-import net.minecraft.util.math.MathHelper;
 import net.minecraft.world.World;
 
-import java.lang.reflect.Field;
-
 /**
- * Replaces 1.12.2's EntityRenderer lightmap with Beta 1.7.3b's lighting algorithm.
+ * Beta 1.7.3's lighting model.
  *
- * Beta had no lightmap texture. All brightness was applied per-vertex via direct
- * glColor4f calls in RenderBlocks. In 1.12.2, a 16×16 lightmap texture is computed
- * each frame by EntityRenderer.updateLightmap and uploaded to GL. Without interception,
- * vanilla applies a quartic gamma lift making light level 0 appear ~40% bright.
- *
- * Beta 1.7.3b lighting model:
- *   effectiveSky = max(0, skylightMap[x][y][z] - skyLightSubtracted)
- *   finalLight   = max(effectiveSky, blocklightMap[x][y][z])
- *   brightness   = lightBrightnessTable[finalLight]   // 0.1–1.0 (patched ambient)
- *   glColor4f(brightness, brightness, brightness, 1.0f)  // neutral white, no tint
- *
- * generateBetaLightmap() overwrites all 256 lightmap pixels with these values
- * and calls updateDynamicTexture() to upload them to GL. It is called in two ways:
- *   - By MixinEntityRenderer before each RETURN in updateLightmap (~60Hz),
- *     guaranteeing our values are the final GL upload each frame.
- *   - Directly from BetaGraphicsEventHandler.onClientTick (20Hz) as a fallback.
- *
- * The EntityRenderer's DynamicTexture field is located by type scan rather than
- * name, making the lookup immune to SRG/MCP mapping differences across Forge builds.
- * World.skylightSubtracted is located by both its MCP and SRG names with a fallback
- * to calculateSkylightSubtracted(1.0F) if neither name is found.
+ * Beta had no lightmap: RenderBlocks coloured each vertex with
+ *   lightBrightnessTable[max(skyLight - skylightSubtracted, blockLight)]
+ * where skylightSubtracted is an integer 0..11 recomputed once per tick, so
+ * daylight fades in eleven distinct steps. Filling 1.12.2's 16x16 lightmap
+ * (u = block light, v = sky light) with that same expression reproduces it
+ * exactly: neutral white, no torch flicker, no gamma curve, and no separate
+ * sky/block colour mix.
  */
 public final class BetaLightmapHelper {
 
-    private static final Field LIGHTMAP_TEXTURE_FIELD;
-    private static final Field SKYLIGHT_SUBTRACTED_FIELD;
+    /** Beta's WorldProvider.generateLightBrightnessTable ambient term (1.12.2: 0.0). */
+    private static final float BETA_OVERWORLD_AMBIENT = 0.05F;
 
-    static {
-        Field lightmap = null;
-        for (Field f : EntityRenderer.class.getDeclaredFields()) {
-            if (f.getType() == DynamicTexture.class) {
-                f.setAccessible(true);
-                lightmap = f;
-                break;
-            }
-        }
-        LIGHTMAP_TEXTURE_FIELD = lightmap;
-        if (LIGHTMAP_TEXTURE_FIELD == null) {
-            System.err.println("[BetaGraphics] FATAL: Could not locate DynamicTexture "
-                + "in EntityRenderer — lightmap will not be patched.");
-        } else {
-            System.out.println("[BetaGraphics] Located EntityRenderer DynamicTexture field '"
-                + lightmap.getName() + "' — lightmap patch ready.");
-        }
-
-        Field sky = null;
-        for (String name : new String[]{ "skylightSubtracted", "field_72989_e" }) {
-            try {
-                Field f = World.class.getDeclaredField(name);
-                f.setAccessible(true);
-                sky = f;
-                System.out.println("[BetaGraphics] Located World.skylightSubtracted as '"
-                    + name + "'.");
-                break;
-            } catch (NoSuchFieldException ignored) { }
-        }
-        SKYLIGHT_SUBTRACTED_FIELD = sky;
-        if (SKYLIGHT_SUBTRACTED_FIELD == null) {
-            System.out.println("[BetaGraphics] World.skylightSubtracted not found by name — "
-                + "falling back to calculateSkylightSubtracted(1.0F).");
-        }
-    }
+    /**
+     * Brightness an opaque block contributes to a smooth-lighting vertex
+     * average: lightBrightnessTable[0] of the current client world, since
+     * opaque blocks store no light in Beta. Read from chunk-builder threads.
+     */
+    private static volatile float occluderBrightness = BETA_OVERWORLD_AMBIENT;
 
     private BetaLightmapHelper() {}
 
     /**
-     * Overwrites the EntityRenderer lightmap texture with Beta 1.7.3b's values.
-     *
-     * Fills the 16×16 lightmap using Beta's max(sky, block) logic pre-baked per
-     * (sky, block) index pair. Output is neutral white with no gamma, no tint,
-     * and no post-processing. Calls updateDynamicTexture() to upload to GL.
+     * Rewrites a client world's lightBrightnessTable with Beta's. Only tables
+     * still on 1.12.2's default 0.0 floor are touched: the Nether's 0.1 floor
+     * is identical in both versions, and modded dimensions with their own
+     * table are left alone.
      */
-    public static void generateBetaLightmap() {
-        if (LIGHTMAP_TEXTURE_FIELD == null) return;
-
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.world == null || mc.entityRenderer == null) return;
-
-        World world = mc.world;
-
-        int skyLightSub;
-        if (SKYLIGHT_SUBTRACTED_FIELD != null) {
-            try {
-                skyLightSub = SKYLIGHT_SUBTRACTED_FIELD.getInt(world);
-            } catch (IllegalAccessException e) {
-                skyLightSub = world.calculateSkylightSubtracted(1.0F);
-            }
-        } else {
-            skyLightSub = world.calculateSkylightSubtracted(1.0F);
-        }
-
-        DynamicTexture lightmapTexture;
-        try {
-            lightmapTexture = (DynamicTexture) LIGHTMAP_TEXTURE_FIELD.get(mc.entityRenderer);
-        } catch (IllegalAccessException e) {
-            return;
-        }
-        if (lightmapTexture == null) return;
-
-        int[] pixels = lightmapTexture.getTextureData();
-        if (pixels == null || pixels.length < 256) return;
-
-        float[] lbt = world.provider.getLightBrightnessTable();
-
-        for (int skyIndex = 0; skyIndex < 16; skyIndex++) {
-            int effectiveSky = Math.max(0, skyIndex - skyLightSub);
-
-            for (int blockIndex = 0; blockIndex < 16; blockIndex++) {
-                int   finalLight = Math.max(effectiveSky, blockIndex);
-                float brightness = MathHelper.clamp(lbt[finalLight], 0.0F, 1.0F);
-                int   b          = (int)(brightness * 255.0F);
-
-                pixels[skyIndex * 16 + blockIndex] = 0xFF000000 | (b << 16) | (b << 8) | b;
+    public static void patchLightBrightnessTable(World world) {
+        float[] table = world.provider.getLightBrightnessTable();
+        if (table[0] == 0.0F) {
+            for (int i = 0; i <= 15; i++) {
+                float darkness = 1.0F - (float) i / 15.0F;
+                table[i] = (1.0F - darkness) / (darkness * 3.0F + 1.0F)
+                    * (1.0F - BETA_OVERWORLD_AMBIENT) + BETA_OVERWORLD_AMBIENT;
             }
         }
+        occluderBrightness = table[0];
+    }
 
-        lightmapTexture.updateDynamicTexture();
+    public static float getOccluderBrightness() {
+        return occluderBrightness;
+    }
+
+    /**
+     * Fills {@code colors} (256 ARGB texels, index = sky * 16 + block).
+     *
+     * @param nightVision 0..1 night vision strength. Beta had no potions, but
+     *                    the effect is kept so the potion still works; for a
+     *                    grey lightmap vanilla's formula reduces to a lerp to 1.
+     */
+    public static void fillLightmap(World world, int[] colors, float nightVision) {
+        float[] table = world.provider.getLightBrightnessTable();
+        int skylightSubtracted = world.calculateSkylightSubtracted(1.0F);
+
+        for (int sky = 0; sky < 16; sky++) {
+            int effectiveSky = Math.max(0, sky - skylightSubtracted);
+            for (int block = 0; block < 16; block++) {
+                float brightness = table[Math.max(effectiveSky, block)];
+                if (nightVision > 0.0F) {
+                    brightness += (1.0F - brightness) * nightVision;
+                }
+                int c = (int) (Math.min(Math.max(brightness, 0.0F), 1.0F) * 255.0F);
+                colors[sky * 16 + block] = 0xFF000000 | c << 16 | c << 8 | c;
+            }
+        }
+    }
+
+    /**
+     * Brightness of rain sheets: Beta sampled getLightBrightness(x, 128, z),
+     * which in a 128-high world is always open sky, i.e. sky light 15.
+     */
+    public static float getOpenSkyBrightness(World world) {
+        float[] table = world.provider.getLightBrightnessTable();
+        return table[Math.max(0, 15 - world.getSkylightSubtracted())];
     }
 }
