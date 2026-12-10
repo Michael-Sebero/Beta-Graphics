@@ -53,7 +53,8 @@ public final class BetaWeatherRenderer {
         double cy = viewer.lastTickPosY + (viewer.posY - viewer.lastTickPosY) * partialTicks;
         double cz = viewer.lastTickPosZ + (viewer.posZ - viewer.lastTickPosZ) * partialTicks;
         int camY = MathHelper.floor(cy);
-        int radius = mc.gameSettings.fancyGraphics ? 10 : 5;
+        // Embeddium Legacy's Weather quality (Default follows Graphics), as vanilla's renderRainSnow uses it.
+        int radius = com.michaelsebero.betagraphics.client.compat.EmbeddiumCompat.fancyWeather() ? 10 : 5;
         float rainBrightness = BetaLightmapHelper.getOpenSkyBrightness(world) * 0.85F + 0.15F;
 
         Tessellator tessellator = Tessellator.getInstance();

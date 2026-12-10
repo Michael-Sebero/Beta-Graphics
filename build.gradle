@@ -11,13 +11,26 @@ targetCompatibility = '1.8'
 
 minecraft {
     mcVersion.set("1.12.2")
-    mcpMappingChannel.set("snapshot")
-    mcpMappingVersion.set("20171003")
+    // Same MCP mappings as Embeddium Legacy (RFG's 1.12.2 default, stable_39), so its dev jar runs in the
+    // dev client unchanged.
+    mcpMappingChannel.set("stable")
+    mcpMappingVersion.set("39")
     username.set("Developer")
 
     // Load the coremod in dev-env runs (gradle runClient).
     // The jar manifest handles this automatically when installed in a real instance.
     extraRunJvmArguments.add("-Dfml.coreMods.load=com.michaelsebero.betagraphics.asm.BetaGraphicsPlugin")
+}
+
+// Embeddium Legacy's dev jar (MCP stable_39 names, like this project), from the sibling checkout.
+// Override with -PembeddiumLegacyJar=/path/to/embeddium-legacy-...-dev.jar
+ext.embeddiumLegacyJar = project.findProperty("embeddiumLegacyJar")
+    ?: "${rootDir}/../Embeddium-Legacy/build/libs/embeddium-legacy-mc1.12.2-0.1.0-dev.jar"
+
+configurations {
+    // Embeddium Legacy's dev jar, copied into run/mods for the dev client
+    // (as a mod jar, so its coremod and access transformer load as they do in a real game).
+    embeddiumLegacyDev
 }
 
 repositories {
@@ -33,10 +46,14 @@ repositories {
 }
 
 dependencies {
-    def mixinBooter = modUtils.enableMixins("zone.rong:mixinbooter:8.9", "mixins.betagraphics.refmap.json")
+    def mixinBooter = modUtils.enableMixins("zone.rong:mixinbooter:10.5", "mixins.betagraphics.refmap.json")
     api(mixinBooter) {
         transitive = false
     }
+
+    // Embeddium Legacy: a required dependency (see @Mod dependencies), not bundled.
+    compileOnly files(embeddiumLegacyJar)
+    embeddiumLegacyDev files(embeddiumLegacyJar)
 
     annotationProcessor "org.ow2.asm:asm-debug-all:5.2"
     annotationProcessor "com.google.guava:guava:32.1.2-jre"
@@ -93,3 +110,9 @@ processResources {
         exclude 'mcmod.info'
     }
 }
+
+def copyEmbeddiumLegacyForRun = tasks.register("copyEmbeddiumLegacyForRun", Copy) {
+    from configurations.embeddiumLegacyDev
+    into file("run/mods")
+}
+tasks.matching { it.name == "runClient" }.configureEach { dependsOn copyEmbeddiumLegacyForRun }

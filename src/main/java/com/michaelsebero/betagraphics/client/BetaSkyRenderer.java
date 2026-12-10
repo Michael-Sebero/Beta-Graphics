@@ -1,5 +1,6 @@
 package com.michaelsebero.betagraphics.client;
 
+import com.michaelsebero.betagraphics.client.compat.EmbeddiumCompat;
 import com.michaelsebero.betagraphics.BetaGraphicsConfig;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
@@ -129,6 +130,7 @@ public final class BetaSkyRenderer {
         GlStateManager.rotate(celestialAngle * 360.0F, 1.0F, 0.0F, 0.0F);
 
         float size = 30.0F;
+        if (EmbeddiumCompat.sunEnabled()) {
         textures.bindTexture(SUN_TEXTURE);
         buffer.begin(7, DefaultVertexFormats.POSITION_TEX);
         buffer.pos(-size, 100.0D, -size).tex(0.0D, 0.0D).endVertex();
@@ -136,8 +138,10 @@ public final class BetaSkyRenderer {
         buffer.pos( size, 100.0D,  size).tex(1.0D, 1.0D).endVertex();
         buffer.pos(-size, 100.0D,  size).tex(0.0D, 1.0D).endVertex();
         tessellator.draw();
+        }
 
         size = 20.0F;
+        if (EmbeddiumCompat.moonEnabled()) {
         textures.bindTexture(MOON_PHASES_TEXTURE);
         int phase = BetaGraphicsConfig.sky.vanillaMoonPhases ? world.getMoonPhase() : 0;
         int column = phase % 4;
@@ -152,10 +156,11 @@ public final class BetaSkyRenderer {
         buffer.pos( size, -100.0D, -size).tex(u0, v0).endVertex();
         buffer.pos(-size, -100.0D, -size).tex(u1, v0).endVertex();
         tessellator.draw();
+        }
 
         GlStateManager.disableTexture2D();
         float stars = world.getStarBrightness(partialTicks) * visibility;
-        if (stars > 0.0F) {
+        if (stars > 0.0F && EmbeddiumCompat.starsEnabled()) {
             GlStateManager.color(stars, stars, stars, stars);
             drawPlane(vboEnabled, starVBO, starGLCallList);
         }

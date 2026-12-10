@@ -55,8 +55,9 @@ public final class BetaLightmapHelper {
      * @param nightVision 0..1 night vision strength. Beta had no potions, but
      *                    the effect is kept so the potion still works; for a
      *                    grey lightmap vanilla's formula reduces to a lerp to 1.
+     * @param gamma       1.12.2's Brightness setting, or -1 for none (Beta had none).
      */
-    public static void fillLightmap(World world, int[] colors, float nightVision) {
+    public static void fillLightmap(World world, int[] colors, float nightVision, float gamma) {
         float[] table = world.provider.getLightBrightnessTable();
         int skylightSubtracted = world.calculateSkylightSubtracted(1.0F);
 
@@ -66,6 +67,12 @@ public final class BetaLightmapHelper {
                 float brightness = table[Math.max(effectiveSky, block)];
                 if (nightVision > 0.0F) {
                     brightness += (1.0F - brightness) * nightVision;
+                }
+                if (gamma >= 0.0F) {
+                    // 1.12.2's Brightness slider, only when the player opts in.
+                    float inv = 1.0F - Math.min(Math.max(brightness, 0.0F), 1.0F);
+                    brightness = brightness * (1.0F - gamma) + (1.0F - inv * inv * inv * inv) * gamma;
+                    brightness = brightness * 0.96F + 0.03F;
                 }
                 int c = (int) (Math.min(Math.max(brightness, 0.0F), 1.0F) * 255.0F);
                 colors[sky * 16 + block] = 0xFF000000 | c << 16 | c << 8 | c;

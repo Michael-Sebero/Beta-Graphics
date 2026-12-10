@@ -20,9 +20,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyConstant;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -83,15 +82,16 @@ public abstract class MixinEntityRenderer {
         ci.cancel();
         if (!this.lightmapUpdateNeeded) return;
 
-        this.mc.mcProfiler.startSection("lightTex");
+        this.mc.profiler.startSection("lightTex");
         float nightVision = 0.0F;
         if (this.mc.player != null && this.mc.player.isPotionActive(MobEffects.NIGHT_VISION)) {
             nightVision = this.getNightVisionBrightness(this.mc.player, partialTicks);
         }
-        BetaLightmapHelper.fillLightmap(world, this.lightmapColors, nightVision);
+        float gamma = BetaGraphicsConfig.lighting.vanillaBrightnessSlider ? this.mc.gameSettings.gammaSetting : -1.0F;
+        BetaLightmapHelper.fillLightmap(world, this.lightmapColors, nightVision, gamma);
         this.lightmapTexture.updateDynamicTexture();
         this.lightmapUpdateNeeded = false;
-        this.mc.mcProfiler.endSection();
+        this.mc.profiler.endSection();
     }
 
     // ── Cave fog darkening ────────────────────────────────────────────────────
@@ -137,9 +137,11 @@ public abstract class MixinEntityRenderer {
      * below y = 32. Vanilla multiplies the camera height by this factor and
      * only darkens while the product is below 1; blindness still zeroes it.
      */
-    @Redirect(method = "updateFogColor", at = @At(value = "INVOKE",
-        target = "Lnet/minecraft/world/WorldProvider;getVoidFogYFactor()D"))
-    private double beta$noVoidFog(WorldProvider provider) {
+    @ModifyVariable(method = "updateFogColor", at = @At(value = "STORE", ordinal = 1))
+    private double beta$noVoidFog(double voidFogFactor) {
+        // The second double stored in updateFogColor is (y * getVoidFogYFactor()). Setting it here rather
+        // than redirecting getVoidFogYFactor leaves that call free for Embeddium Legacy's own void-fog
+        // option (its redirect is required, so a second redirect there would crash the game).
         return 1.0E9D;
     }
 
@@ -178,21 +180,15 @@ public abstract class MixinEntityRenderer {
         if (!BetaGraphicsConfig.entities.betaWeather || this.mc.world.provider.getWeatherRenderer() != null) return;
 
         ci.cancel();
+        // Embeddium Legacy's "Rain & snow" option off: draw nothing, as its own hook would.
+        if (!com.michaelsebero.betagraphics.client.compat.EmbeddiumCompat.rainSnowEnabled()) return;
         // Beta baked brightness into the vertex colour; the lightmap would apply it twice.
         this.disableLightmap();
         BetaWeatherRenderer.render(this.mc, this.random, this.rendererUpdateCount, partialTicks);
     }
 
-    // ── Clouds ────────────────────────────────────────────────────────────────
-
-    /**
-     * renderWorldPass draws clouds before terrain when the camera is below
-     * y = 128 and after translucent blocks when above, hard-coding 1.12.2's
-     * cloud height. Use the actual (Beta, 108) height so clouds blend
-     * correctly when seen from just above them.
-     */
-    @ModifyConstant(method = "renderWorldPass", constant = @Constant(doubleValue = 128.0D))
-    private double beta$cloudLayerHeight(double vanillaCloudHeight) {
-        return this.mc.world != null ? this.mc.world.provider.getCloudHeight() : vanillaCloudHeight;
-    }
+    // Clouds: renderWorldPass compares the camera with a hard-coded 128 to decide whether clouds
+    // draw before terrain or after translucent blocks. Embeddium Legacy (a required dependency)
+    // already replaces that constant with the world's cloud height, i.e. Beta's 108 from
+    // MixinWorldProvider; modifying the same constant here as well would crash its required hook.
 }

@@ -23,7 +23,7 @@ public abstract class MixinBlockLeaves extends Block {
     }
 
     /** Fast: SOLID. Fancy: CUTOUT, as Beta had no mipmapping. */
-    @Inject(method = "getBlockLayer", at = @At("HEAD"), cancellable = true)
+    @Inject(method = "getRenderLayer", at = @At("HEAD"), cancellable = true)
     private void beta$leafRenderLayer(CallbackInfoReturnable<BlockRenderLayer> cir) {
         cir.setReturnValue(BetaLeavesHelper.getLeafRenderLayer());
     }

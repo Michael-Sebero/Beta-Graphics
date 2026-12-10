@@ -20,6 +20,8 @@ public abstract class MixinWorldProvider {
 
     @Inject(method = "getCloudHeight", at = @At("HEAD"), cancellable = true)
     private void beta$cloudHeight(CallbackInfoReturnable<Float> cir) {
+        // A cloud height set in Embeddium Legacy's Extra options takes precedence.
+        if (com.michaelsebero.betagraphics.client.compat.EmbeddiumCompat.cloudHeightOverride() >= 0) return;
         cir.setReturnValue(108.0F);
     }
 }

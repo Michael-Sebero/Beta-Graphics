@@ -1,10 +1,15 @@
 package com.michaelsebero.betagraphics;
 
 import com.michaelsebero.betagraphics.client.BetaLightmapHelper;
+import com.michaelsebero.betagraphics.client.BetaSmoothLighting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.item.ItemBow;
+import net.minecraftforge.client.event.FOVUpdateEvent;
+import net.minecraftforge.client.event.RenderTooltipEvent;
 import net.minecraftforge.common.config.Config;
 import net.minecraftforge.common.config.ConfigManager;
 import net.minecraftforge.event.world.BlockEvent;
@@ -31,8 +36,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  *    hadn't reached neighbouring chunk sections yet.
  */
 public class BetaGraphicsEventHandler {
-
-    private static final int BETA_AO = 1;
 
     /** Ticks to wait before re-rendering around a changed light source. */
     private static final int LIGHT_REBUILD_DELAY_TICKS = 5;
@@ -77,12 +80,14 @@ public class BetaGraphicsEventHandler {
 
         if (!aoDefaultChecked) {
             aoDefaultChecked = true;
-            if (!BetaGraphicsConfig.defaults.aoDefaultApplied) {
-                mc.gameSettings.ambientOcclusion = BETA_AO;
-                mc.gameSettings.saveOptions();
-                BetaGraphicsConfig.defaults.aoDefaultApplied = true;
+            if (!BetaGraphicsConfig.defaults.moonDefaultApplied) {
+                // The default changed to modern moon phases; move existing configs over once.
+                BetaGraphicsConfig.sky.vanillaMoonPhases = true;
+                BetaGraphicsConfig.defaults.moonDefaultApplied = true;
                 BetaGraphicsConfig.save();
             }
+            // First run: set Minecraft's, Embeddium Legacy's and Extra's settings for the Beta look, once.
+            com.michaelsebero.betagraphics.client.BetaFirstRun.applyIfNeeded(mc);
         }
 
         WorldClient world = mc.world;
@@ -94,6 +99,12 @@ public class BetaGraphicsEventHandler {
         int skylightSubtracted = world.calculateSkylightSubtracted(1.0F);
         if (world.getSkylightSubtracted() != skylightSubtracted) {
             world.setSkylightSubtracted(skylightSubtracted);
+            // Beta's smooth lighting is baked into the chunk mesh, so, like Beta's
+            // World.tick -> updateAllRenderers, every step of dusk and dawn re-renders
+            // the view (nearest chunks first, which gives Beta's visible wave).
+            if (mc.gameSettings.ambientOcclusion != 0 && BetaSmoothLighting.isActive()) {
+                rerenderView(mc, world);
+            }
         }
 
         for (Iterator<PendingRebuild> it = pendingRebuilds.iterator(); it.hasNext(); ) {
@@ -106,6 +117,13 @@ public class BetaGraphicsEventHandler {
                 p.getX() - r, p.getY() - r, p.getZ() - r,
                 p.getX() + r, p.getY() + r, p.getZ() + r);
         }
+    }
+
+    private static void rerenderView(Minecraft mc, WorldClient world) {
+        if (mc.getRenderViewEntity() == null) return;
+        BlockPos c = mc.getRenderViewEntity().getPosition();
+        int r = (mc.gameSettings.renderDistanceChunks + 1) * 16;
+        world.markBlockRangeForRenderUpdate(c.getX() - r, 0, c.getZ() - r, c.getX() + r, 255, c.getZ() + r);
     }
 
     // ── Light sources placed / broken (integrated server thread) ─────────────
@@ -127,12 +145,53 @@ public class BetaGraphicsEventHandler {
         }
     }
 
+    // ── Field of view ─────────────────────────────────────────────────────────
+
+    /**
+     * Beta's getFOVModifier had no movement term (no sprinting, flying or speed
+     * effects existed). The underwater and death FOV are applied elsewhere and are
+     * the same in both versions. A drawn bow keeps its zoom: bows stay modern.
+     */
+    @SubscribeEvent
+    public void onFovUpdate(FOVUpdateEvent event) {
+        if (!BetaGraphicsConfig.entities.betaFov) return;
+        EntityPlayer player = event.getEntity();
+        if (player.isHandActive() && player.getActiveItemStack().getItem() instanceof ItemBow) return;
+        event.setNewfov(1.0F);
+    }
+
+    // ── Tooltips ──────────────────────────────────────────────────────────────
+
+    /**
+     * Beta's GuiContainer drew the item name over a single translucent black box
+     * (0xC0000000) with no border; 1.12.2's panel is near-opaque purple-black with a
+     * purple gradient border.
+     */
+    @SubscribeEvent
+    public void onTooltipColor(RenderTooltipEvent.Color event) {
+        if (!BetaGraphicsConfig.gui.betaTooltips) return;
+        event.setBackground(0xC0000000);
+        event.setBorderStart(0);
+        event.setBorderEnd(0);
+    }
+
     // ── Config GUI ────────────────────────────────────────────────────────────
 
     @SubscribeEvent
     public void onConfigChanged(ConfigChangedEvent.OnConfigChangedEvent event) {
         if (BetaGraphicsMod.MOD_ID.equals(event.getModID())) {
+            boolean smoothBefore = BetaGraphicsConfig.lighting.betaAmbientOcclusion;
+            boolean bedBefore = BetaGraphicsConfig.world.betaBed;
+            boolean repairBefore = BetaGraphicsConfig.lighting.repairUnlitLightSources;
             ConfigManager.sync(BetaGraphicsMod.MOD_ID, Config.Type.INSTANCE);
+            Minecraft mc = Minecraft.getMinecraft();
+            if ((smoothBefore != BetaGraphicsConfig.lighting.betaAmbientOcclusion
+                || bedBefore != BetaGraphicsConfig.world.betaBed) && mc.world != null) {
+                mc.renderGlobal.loadRenderers(); // chunk meshes changed (baked lighting, bed model)
+            }
+            if (!repairBefore && BetaGraphicsConfig.lighting.repairUnlitLightSources) {
+                com.michaelsebero.betagraphics.client.BetaLightRepair.requeueView();
+            }
         }
     }
 }
