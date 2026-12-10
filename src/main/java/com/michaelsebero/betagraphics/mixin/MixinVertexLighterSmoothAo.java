@@ -33,6 +33,7 @@ public abstract class MixinVertexLighterSmoothAo extends VertexLighterFlat {
     /** Corner brightnesses per face, computed on first use for the current block. */
     @Unique private final float[][] beta$corners = new float[6][4];
     @Unique private final boolean[] beta$cornersValid = new boolean[6];
+    @Unique private final BetaSmoothLighting.Neighborhood beta$neighborhood = new BetaSmoothLighting.Neighborhood();
     /** Extent of the current quad (shifted block-local coordinates). */
     @Unique private final float[] beta$min = new float[3];
     @Unique private final float[] beta$max = new float[3];
@@ -57,6 +58,8 @@ public abstract class MixinVertexLighterSmoothAo extends VertexLighterFlat {
         this.beta$active = BetaSmoothLighting.isActive();
         if (!this.beta$active) return;
         java.util.Arrays.fill(this.beta$cornersValid, false);
+        this.beta$neighborhood.reset(this.blockInfo.getWorld(), this.blockInfo.getBlockPos(),
+            this.blockInfo.getState().getLightValue(this.blockInfo.getWorld(), this.blockInfo.getBlockPos()));
         // Forge's 3x3x3 light/AO matrix isn't used; only the random model offset is.
         this.blockInfo.updateShift();
         ci.cancel();
@@ -120,9 +123,7 @@ public abstract class MixinVertexLighterSmoothAo extends VertexLighterFlat {
         int f = face.ordinal();
         float[] corners = this.beta$corners[f];
         if (!this.beta$cornersValid[f]) {
-            BetaSmoothLighting.faceCorners(this.blockInfo.getWorld(), this.blockInfo.getBlockPos(),
-                this.blockInfo.getState().getLightValue(this.blockInfo.getWorld(), this.blockInfo.getBlockPos()),
-                face, corners);
+            BetaSmoothLighting.faceCorners(this.beta$neighborhood, face, corners);
             this.beta$cornersValid[f] = true;
         }
 

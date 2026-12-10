@@ -47,6 +47,7 @@ public abstract class MixinVintageBlockRenderer {
     @Unique private boolean beta$torch;
     @Unique private final float[][] beta$corners = new float[6][4];
     @Unique private final boolean[] beta$cornersValid = new boolean[6];
+    @Unique private final BetaSmoothLighting.Neighborhood beta$neighborhood = new BetaSmoothLighting.Neighborhood();
 
     @Inject(method = "renderModel", at = @At("HEAD"))
     private void beta$beginBlock(IBakedModel model, IBlockState state, BlockPos pos, CeleritasBlockAccess access,
@@ -56,6 +57,7 @@ public abstract class MixinVintageBlockRenderer {
         this.beta$torch = !this.beta$smooth && state.getBlock() instanceof BlockTorch
             && BetaBlockShapes.isActive() && state.getLightValue(access, pos) > 0;
         Arrays.fill(this.beta$cornersValid, false);
+        if (this.beta$smooth) this.beta$neighborhood.reset(access, pos, state.getLightValue(access, pos));
     }
 
     @Inject(method = "getVertexLight", at = @At("RETURN"))
@@ -82,8 +84,7 @@ public abstract class MixinVintageBlockRenderer {
         EnumFacing face = EnumFacing.getFacingFromVector(nx, ny, nz);
         float[] corners = this.beta$corners[face.ordinal()];
         if (!this.beta$cornersValid[face.ordinal()]) {
-            BetaSmoothLighting.faceCorners(this.currentBlockAccess, pos,
-                this.currentState.getLightValue(this.currentBlockAccess, pos), face, corners);
+            BetaSmoothLighting.faceCorners(this.beta$neighborhood, face, corners);
             this.beta$cornersValid[face.ordinal()] = true;
         }
 

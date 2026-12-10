@@ -62,44 +62,94 @@ public final class BetaSmoothLighting {
      * (see {@link #axisU}/{@link #axisV}).
      */
     public static void faceCorners(IBlockAccess world, BlockPos pos, int emission, EnumFacing face, float[] out) {
-        WorldClient client = Minecraft.getMinecraft().world;
-        if (client == null) {
+        Neighborhood n = new Neighborhood();
+        n.reset(world, pos, emission);
+        faceCorners(n, face, out);
+    }
+
+    /** Same as above, reading every sample through a block's cached 3x3x3 neighbourhood. */
+    public static void faceCorners(Neighborhood n, EnumFacing face, float[] out) {
+        if (!n.valid) {
             out[0] = out[1] = out[2] = out[3] = 1.0F;
             return;
         }
-        float[] table = client.provider.getLightBrightnessTable();
-        int sub = client.getSkylightSubtracted();
-
         EnumFacing uNeg = U_NEG[face.ordinal()];
         EnumFacing vNeg = V_NEG[face.ordinal()];
-        EnumFacing uPos = uNeg.getOpposite();
-        EnumFacing vPos = vNeg.getOpposite();
+        int lx = face.getXOffset(), ly = face.getYOffset(), lz = face.getZOffset();
+        int ux = -uNeg.getXOffset(), uy = -uNeg.getYOffset(), uz = -uNeg.getZOffset(); // +u
+        int vx = -vNeg.getXOffset(), vy = -vNeg.getYOffset(), vz = -vNeg.getZOffset(); // +v
 
-        BlockPos layer = pos.offset(face);
-        BlockPos un = layer.offset(uNeg);
-        BlockPos up = layer.offset(uPos);
-        BlockPos vn = layer.offset(vNeg);
-        BlockPos vp = layer.offset(vPos);
+        float c = n.brightness(lx, ly, lz);
+        float bUn = n.brightness(lx - ux, ly - uy, lz - uz);
+        float bUp = n.brightness(lx + ux, ly + uy, lz + uz);
+        float bVn = n.brightness(lx - vx, ly - vy, lz - vz);
+        float bVp = n.brightness(lx + vx, ly + vy, lz + vz);
+        boolean sUn = n.solid(lx - ux, ly - uy, lz - uz);
+        boolean sUp = n.solid(lx + ux, ly + uy, lz + uz);
+        boolean sVn = n.solid(lx - vx, ly - vy, lz - vz);
+        boolean sVp = n.solid(lx + vx, ly + vy, lz + vz);
 
-        float c = brightness(world, layer, emission, table, sub);
-        float bUn = brightness(world, un, emission, table, sub);
-        float bUp = brightness(world, up, emission, table, sub);
-        float bVn = brightness(world, vn, emission, table, sub);
-        float bVp = brightness(world, vp, emission, table, sub);
-        boolean sUn = solid(world, un);
-        boolean sUp = solid(world, up);
-        boolean sVn = solid(world, vn);
-        boolean sVp = solid(world, vp);
-
-        float cNN = sUn && sVn ? bUn : brightness(world, un.offset(vNeg), emission, table, sub);
-        float cPN = sUp && sVn ? bUp : brightness(world, up.offset(vNeg), emission, table, sub);
-        float cNP = sUn && sVp ? bUn : brightness(world, un.offset(vPos), emission, table, sub);
-        float cPP = sUp && sVp ? bUp : brightness(world, up.offset(vPos), emission, table, sub);
+        float cNN = sUn && sVn ? bUn : n.brightness(lx - ux - vx, ly - uy - vy, lz - uz - vz);
+        float cPN = sUp && sVn ? bUp : n.brightness(lx + ux - vx, ly + uy - vy, lz + uz - vz);
+        float cNP = sUn && sVp ? bUn : n.brightness(lx - ux + vx, ly - uy + vy, lz - uz + vz);
+        float cPP = sUp && sVp ? bUp : n.brightness(lx + ux + vx, ly + uy + vy, lz + uz + vz);
 
         out[0] = (c + bUn + bVn + cNN) / 4.0F;
         out[1] = (c + bUp + bVn + cPN) / 4.0F;
         out[2] = (c + bUn + bVp + cNP) / 4.0F;
         out[3] = (c + bUp + bVp + cPP) / 4.0F;
+    }
+
+    /**
+     * The 3x3x3 blocks around one block, sampled on demand and kept for all its faces.
+     * Every value Beta's smooth lighting reads for any face lies in this cube, so a block
+     * costs at most 27 light and 27 material lookups however many faces it draws.
+     */
+    public static final class Neighborhood {
+        private final float[] bright = new float[27];
+        private final boolean[] solid = new boolean[27];
+        private final boolean[] haveBright = new boolean[27];
+        private final boolean[] haveSolid = new boolean[27];
+        private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        private IBlockAccess world;
+        private int x, y, z, emission, sub;
+        private float[] table;
+        boolean valid;
+
+        public void reset(IBlockAccess world, BlockPos pos, int emission) {
+            WorldClient client = Minecraft.getMinecraft().world;
+            this.valid = client != null && world != null;
+            if (!this.valid) return;
+            this.world = world;
+            this.x = pos.getX();
+            this.y = pos.getY();
+            this.z = pos.getZ();
+            this.emission = emission;
+            this.table = client.provider.getLightBrightnessTable();
+            this.sub = client.getSkylightSubtracted();
+            java.util.Arrays.fill(this.haveBright, false);
+            java.util.Arrays.fill(this.haveSolid, false);
+        }
+
+        float brightness(int dx, int dy, int dz) {
+            int i = (dx + 1) * 9 + (dy + 1) * 3 + (dz + 1);
+            if (!this.haveBright[i]) {
+                this.cursor.setPos(this.x + dx, this.y + dy, this.z + dz);
+                this.bright[i] = BetaSmoothLighting.brightness(this.world, this.cursor, this.emission, this.table, this.sub);
+                this.haveBright[i] = true;
+            }
+            return this.bright[i];
+        }
+
+        boolean solid(int dx, int dy, int dz) {
+            int i = (dx + 1) * 9 + (dy + 1) * 3 + (dz + 1);
+            if (!this.haveSolid[i]) {
+                this.cursor.setPos(this.x + dx, this.y + dy, this.z + dz);
+                this.solid[i] = BetaSmoothLighting.solid(this.world, this.cursor);
+                this.haveSolid[i] = true;
+            }
+            return this.solid[i];
+        }
     }
 
     /**
@@ -171,7 +221,7 @@ public final class BetaSmoothLighting {
 
     /** ChunkCache.getLightValueExt(x, y, z, true). */
     private static int lightValue(IBlockAccess world, BlockPos pos, int sub) {
-        if (pos.getY() < 0) return 0;
+        if (pos.getY() < 0 && vanillaHeight()) return 0;
         if (world.getBlockState(pos).useNeighborBrightness()) {
             int light = 0;
             for (EnumFacing side : BETA_NEIGHBOURS) {
@@ -182,9 +232,18 @@ public final class BetaSmoothLighting {
         return storedLight(world, pos, sub);
     }
 
+    /**
+     * Beta's "no light below y = 0" only holds for a world that starts at 0; with an
+     * extended-height mod blocks below 0 are real and keep their stored light.
+     */
+    private static boolean vanillaHeight() {
+        WorldClient world = Minecraft.getMinecraft().world;
+        return world == null || world.getHeight() <= 256;
+    }
+
     /** Chunk.getBlockLightValue: max(sky - skylightSubtracted, block); nothing below the world. */
     private static int storedLight(IBlockAccess world, BlockPos pos, int sub) {
-        if (pos.getY() < 0) return 0;
+        if (pos.getY() < 0 && vanillaHeight()) return 0;
         int sky;
         int block;
         if (world instanceof ChunkCache) {

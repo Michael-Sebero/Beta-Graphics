@@ -2,6 +2,7 @@ package com.michaelsebero.betagraphics.client;
 
 import com.michaelsebero.betagraphics.BetaGraphicsConfig;
 import com.michaelsebero.betagraphics.BetaGraphicsMod;
+import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.WorldClient;
@@ -18,8 +19,12 @@ import net.minecraftforge.fml.common.gameevent.TickEvent;
 import net.minecraftforge.fml.relauncher.Side;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Relights light sources that arrive dark.
@@ -32,21 +37,30 @@ import java.util.Map;
  * minutes. Beta lit these straight away, and with Beta's darker nights an unlit
  * lava lake or lamp post stands out.
  *
- * Each chunk the client receives is scanned once for blocks that give off more
- * light than is stored at their position; those get a block-light update, as
- * if they had just been placed. Sources too close to an unloaded chunk are
- * retried until it loads. Client-side only: the save is left as it is.
+ * Cost is kept bounded, because terrain with many unlit sources (Beta-style lava
+ * seas) would otherwise keep the main thread busy and starve chunk uploads:
+ *  - each chunk the client receives is scanned once;
+ *  - a source too close to an unloaded chunk is remembered by position and retried
+ *    only when a chunk near it loads, never by rescanning;
+ *  - all work runs within a small time budget per tick, nearest chunks first.
+ * Client-side only: the save is left as it is.
  */
 @Mod.EventBusSubscriber(value = Side.CLIENT, modid = BetaGraphicsMod.MOD_ID)
 public final class BetaLightRepair {
 
     private BetaLightRepair() {}
 
-    private static final int CHUNKS_PER_TICK = 6;
-    private static final int MAX_ATTEMPTS = 200;
+    /** Main-thread time per tick for scanning and relighting. */
+    private static final long BUDGET_NANOS = 2_000_000L;
+    /** isAreaLoaded(pos, 17) reaches two chunks out. */
+    private static final int NEIGHBOUR_RADIUS = 2;
 
-    private static final ArrayDeque<ChunkPos> QUEUE = new ArrayDeque<>();
-    private static final Map<ChunkPos, Integer> ATTEMPTS = new HashMap<>();
+    /** Chunks received but not yet scanned. */
+    private static final Set<ChunkPos> TO_SCAN = new HashSet<>();
+    /** Light sources waiting for nearby chunks, by chunk. */
+    private static final Map<ChunkPos, List<BlockPos>> DEFERRED = new HashMap<>();
+    /** Deferred sources whose surroundings may now be loaded. */
+    private static final ArrayDeque<BlockPos> READY = new ArrayDeque<>();
     /** Light sources relit since the world loaded (for testing). */
     public static int relit;
 
@@ -54,41 +68,34 @@ public final class BetaLightRepair {
     public static void onChunkLoad(ChunkEvent.Load event) {
         if (!event.getWorld().isRemote) return;
         ChunkPos pos = event.getChunk().getPos();
-        if (ATTEMPTS.putIfAbsent(pos, 0) == null) QUEUE.add(pos);
+        TO_SCAN.add(pos);
+        // A newly loaded chunk may complete the surroundings of sources deferred nearby.
+        for (int dx = -NEIGHBOUR_RADIUS; dx <= NEIGHBOUR_RADIUS; dx++) {
+            for (int dz = -NEIGHBOUR_RADIUS; dz <= NEIGHBOUR_RADIUS; dz++) {
+                List<BlockPos> waiting = DEFERRED.remove(new ChunkPos(pos.x + dx, pos.z + dz));
+                if (waiting != null) READY.addAll(waiting);
+            }
+        }
+    }
+
+    @SubscribeEvent
+    public static void onChunkUnload(ChunkEvent.Unload event) {
+        if (!event.getWorld().isRemote) return;
+        ChunkPos pos = event.getChunk().getPos();
+        TO_SCAN.remove(pos);
+        DEFERRED.remove(pos);
     }
 
     @SubscribeEvent
     public static void onWorldUnload(WorldEvent.Unload event) {
         if (!event.getWorld().isRemote) return;
-        QUEUE.clear();
-        ATTEMPTS.clear();
+        TO_SCAN.clear();
+        DEFERRED.clear();
+        READY.clear();
         relit = 0;
     }
 
-    @SubscribeEvent
-    public static void onClientTick(TickEvent.ClientTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || !BetaGraphicsConfig.lighting.repairUnlitLightSources) return;
-        WorldClient world = Minecraft.getMinecraft().world;
-        if (world == null) return;
-
-        for (int n = 0; n < CHUNKS_PER_TICK && !QUEUE.isEmpty(); n++) {
-            ChunkPos pos = QUEUE.poll();
-            Chunk chunk = world.getChunkProvider().getLoadedChunk(pos.x, pos.z);
-            if (chunk == null || chunk.isEmpty()) {
-                ATTEMPTS.remove(pos);
-                continue;
-            }
-            int attempts = ATTEMPTS.getOrDefault(pos, 0);
-            if (repair(world, chunk) && attempts < MAX_ATTEMPTS) {
-                ATTEMPTS.put(pos, attempts + 1);
-                QUEUE.add(pos); // some sources sit next to a chunk that hasn't arrived yet
-            } else {
-                ATTEMPTS.remove(pos);
-            }
-        }
-    }
-
-    /** Queues every chunk in view again (used when the option is switched on). */
+    /** Queues every loaded chunk in view again (used when the option is switched on). */
     public static void requeueView() {
         Minecraft mc = Minecraft.getMinecraft();
         if (mc.world == null || mc.getRenderViewEntity() == null) return;
@@ -96,15 +103,41 @@ public final class BetaLightRepair {
         int r = mc.gameSettings.renderDistanceChunks + 1;
         for (int x = cx - r; x <= cx + r; x++) {
             for (int z = cz - r; z <= cz + r; z++) {
-                ChunkPos pos = new ChunkPos(x, z);
-                if (ATTEMPTS.putIfAbsent(pos, 0) == null) QUEUE.add(pos);
+                TO_SCAN.add(new ChunkPos(x, z));
             }
         }
     }
 
-    /** @return true if some light source couldn't be lit yet because a neighbouring chunk is missing. */
-    private static boolean repair(WorldClient world, Chunk chunk) {
-        boolean deferred = false;
+    @SubscribeEvent
+    public static void onClientTick(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || !BetaGraphicsConfig.lighting.repairUnlitLightSources) return;
+        Minecraft mc = Minecraft.getMinecraft();
+        WorldClient world = mc.world;
+        if (world == null || mc.getRenderViewEntity() == null) return;
+        long deadline = System.nanoTime() + BUDGET_NANOS;
+
+        // Retry deferred sources whose neighbourhood just filled in.
+        while (!READY.isEmpty() && System.nanoTime() < deadline) {
+            relight(world, READY.poll());
+        }
+
+        // Scan new chunks, nearest to the player first.
+        int px = mc.getRenderViewEntity().chunkCoordX, pz = mc.getRenderViewEntity().chunkCoordZ;
+        while (!TO_SCAN.isEmpty() && System.nanoTime() < deadline) {
+            ChunkPos nearest = null;
+            int best = Integer.MAX_VALUE;
+            for (ChunkPos p : TO_SCAN) {
+                int d = (p.x - px) * (p.x - px) + (p.z - pz) * (p.z - pz);
+                if (d < best) { best = d; nearest = p; }
+            }
+            TO_SCAN.remove(nearest);
+            Chunk chunk = world.getChunkProvider().getLoadedChunk(nearest.x, nearest.z);
+            if (chunk != null && !chunk.isEmpty()) scan(world, chunk);
+        }
+    }
+
+    /** One pass over a chunk: relight what can be lit now, remember the rest. */
+    private static void scan(WorldClient world, Chunk chunk) {
         int baseX = chunk.x << 4, baseZ = chunk.z << 4;
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         for (ExtendedBlockStorage section : chunk.getBlockStorageArray()) {
@@ -114,20 +147,27 @@ public final class BetaLightRepair {
                 for (int z = 0; z < 16; z++) {
                     for (int x = 0; x < 16; x++) {
                         IBlockState state = section.get(x, y, z);
-                        if (state.getMaterial() == net.minecraft.block.material.Material.AIR) continue;
+                        if (state.getMaterial() == Material.AIR) continue;
                         pos.setPos(baseX + x, baseY + y, baseZ + z);
                         int light = state.getLightValue(world, pos);
-                        if (light <= 0 || section.getBlockLight(x, y, z) >= light) continue;
-                        if (!world.isAreaLoaded(pos, 17, false)) {
-                            deferred = true;
-                            continue;
+                        if (light > 0 && section.getBlockLight(x, y, z) < light) {
+                            relight(world, pos.toImmutable());
                         }
-                        BlockPos source = pos.toImmutable();
-                        if (world.checkLightFor(EnumSkyBlock.BLOCK, source)) relit++;
                     }
                 }
             }
         }
-        return deferred;
+    }
+
+    private static void relight(WorldClient world, BlockPos pos) {
+        IBlockState state = world.getBlockState(pos);
+        int light = state.getLightValue(world, pos);
+        // Lit meanwhile (a neighbour's relight often lights a whole lava pool), or gone.
+        if (light <= 0 || world.getLightFor(EnumSkyBlock.BLOCK, pos) >= light) return;
+        if (!world.isAreaLoaded(pos, 17, false)) {
+            DEFERRED.computeIfAbsent(new ChunkPos(pos), k -> new ArrayList<>()).add(pos);
+            return;
+        }
+        if (world.checkLightFor(EnumSkyBlock.BLOCK, pos)) relit++;
     }
 }

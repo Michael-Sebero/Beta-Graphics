@@ -123,7 +123,8 @@ public class BetaGraphicsEventHandler {
         if (mc.getRenderViewEntity() == null) return;
         BlockPos c = mc.getRenderViewEntity().getPosition();
         int r = (mc.gameSettings.renderDistanceChunks + 1) * 16;
-        world.markBlockRangeForRenderUpdate(c.getX() - r, 0, c.getZ() - r, c.getX() + r, 255, c.getZ() + r);
+        // The world's real height, so extended-height worlds re-render all the way up.
+        world.markBlockRangeForRenderUpdate(c.getX() - r, 0, c.getZ() - r, c.getX() + r, world.getHeight() - 1, c.getZ() + r);
     }
 
     // ── Light sources placed / broken (integrated server thread) ─────────────
